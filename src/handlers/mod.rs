@@ -107,6 +107,7 @@ impl<'a> Renderer<'a> {
             Node::Paragraph(n) => self.render_children(&n.children, node),
             Node::Root(_) => self.render_root(node),
             Node::Definition(_) => Ok(String::new()),
+            Node::Break(_) => Ok("\n".to_owned()),
             _ => Ok(String::new()),
         }
     }
