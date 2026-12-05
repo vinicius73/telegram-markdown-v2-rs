@@ -1,19 +1,20 @@
-use markdown::{ParseOptions, to_mdast};
 use regex::Regex;
 use std::sync::OnceLock;
 
 use crate::definitions::collect_definitions;
-use crate::errors::{Error, Result};
+use crate::errors::Result;
 use crate::handlers::{RenderContext, Renderer};
 use crate::types::{TextType, UnsupportedTagsStrategy};
 use crate::utils::escape_symbols;
 
+mod native;
+
 const U_START: &str = "TGMDV2USTART";
 const U_END: &str = "TGMDV2UEND";
-const S_START: &str = "TGMDV2SSTART";
-const S_END: &str = "TGMDV2SEND";
+// The leading < terminates bare URLs. Punctuation at both ends preserves emphasis.
+const SPOILER_MARK: &str = "<:TGMDV2SPOILER:";
 const EXPAND_FIRST: &str = "TGMDV2EXPFIRST ";
-const EXPAND_END: &str = "TGMDV2EXPENDMARK";
+const EXPAND_END: &str = "<:TGMDV2EXPENDMARK";
 const EXPAND_FIRST_LINE: &str = "> TGMDV2EXPFIRST ";
 
 const UNDERLINE_PATTERN: &str = r"(?s)<(?:u|ins)>(.*?)</(?:u|ins)>";
@@ -173,7 +174,22 @@ fn fence_marker(line: &str) -> Option<Fence> {
     (len >= 3).then_some(Fence { marker, len })
 }
 
-fn transform_outside_inline_code<F>(input: &str, transform: &mut F) -> String
+fn is_escaped(text: &str, offset: usize) -> bool {
+    let backslashes = text.as_bytes()[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeSyntax {
+    Gfm,
+    Telegram,
+}
+
+fn transform_outside_inline_code<F>(input: &str, syntax: CodeSyntax, transform: &mut F) -> String
 where
     F: FnMut(&str) -> String,
 {
@@ -187,7 +203,7 @@ where
     let mut plain_start = 0;
 
     while i < bytes.len() {
-        if bytes[i] != b'`' {
+        if bytes[i] != b'`' || is_escaped(input, i) {
             i += 1;
             continue;
         }
@@ -201,7 +217,7 @@ where
         let mut j = i + tick_len;
         let mut close_start: Option<usize> = None;
         while j < bytes.len() {
-            if bytes[j] != b'`' {
+            if bytes[j] != b'`' || (syntax == CodeSyntax::Telegram && is_escaped(input, j)) {
                 j += 1;
                 continue;
             }
@@ -242,7 +258,7 @@ where
     out
 }
 
-fn transform_outside_code<F>(input: &str, mut transform: F) -> String
+fn transform_outside_code<F>(input: &str, syntax: CodeSyntax, mut transform: F) -> String
 where
     F: FnMut(&str) -> String,
 {
@@ -252,7 +268,7 @@ where
 
     let flush_outside = |out: &mut String, buf: &mut String, transform: &mut F| {
         if !buf.is_empty() {
-            out.push_str(&transform_outside_inline_code(buf, transform));
+            out.push_str(&transform_outside_inline_code(buf, syntax, transform));
             buf.clear();
         }
     };
@@ -287,7 +303,7 @@ where
 }
 
 fn preprocess_v2_html_tags(text: &str) -> String {
-    transform_outside_code(text, |chunk| {
+    transform_outside_code(text, CodeSyntax::Gfm, |chunk| {
         let chunk = preprocess_expandable_blockquotes(chunk);
         if !chunk.contains('<') {
             return chunk;
@@ -307,7 +323,10 @@ fn preprocess_v2_html_tags(text: &str) -> String {
         let with_underlines =
             underline_re().replace_all(with_times.as_ref(), format!("{U_START}${{1}}{U_END}"));
         spoiler_re()
-            .replace_all(with_underlines.as_ref(), format!("{S_START}${{1}}{S_END}"))
+            .replace_all(
+                with_underlines.as_ref(),
+                format!("{SPOILER_MARK}${{1}}{SPOILER_MARK}"),
+            )
             .to_string()
     })
 }
@@ -317,8 +336,7 @@ fn postprocess_v2_chunk(chunk: &str) -> String {
         && !chunk.contains(EXPAND_END)
         && !chunk.contains(U_START)
         && !chunk.contains(U_END)
-        && !chunk.contains(S_START)
-        && !chunk.contains(S_END)
+        && !chunk.contains(SPOILER_MARK)
     {
         return chunk.to_owned();
     }
@@ -332,11 +350,11 @@ fn postprocess_v2_chunk(chunk: &str) -> String {
         chunk.to_owned()
     };
     let with_underlines = with_expandable.replace(U_START, "__").replace(U_END, "__");
-    with_underlines.replace(S_START, "||").replace(S_END, "||")
+    with_underlines.replace(SPOILER_MARK, "||")
 }
 
 fn finalize_v2_output(rendered: &str) -> String {
-    transform_outside_code(rendered, |chunk| {
+    transform_outside_code(rendered, CodeSyntax::Telegram, |chunk| {
         postprocess_v2_chunk(&chunk.replace("<!---->\n", ""))
     })
 }
@@ -379,7 +397,9 @@ pub fn convert(markdown: &str) -> Result<String> {
 /// - [`UnsupportedTagsStrategy::Escape`]: escape the unsupported content as plain text.
 /// - [`UnsupportedTagsStrategy::Remove`]: drop the unsupported content entirely.
 ///
-/// Independently of `strategy`, this converter recognizes the following HTML patterns
+/// All strategies recognize native spoilers (`||…||`) and expandable blockquotes
+/// (a final unpaired `||` on the last quoted line, optionally introduced by `**>`).
+/// The converter also recognizes the following HTML patterns
 /// outside inline/fenced code and turns them into Telegram MarkdownV2 markers:
 ///
 /// - `<u>…</u>` → `__…__` (underline)
@@ -402,8 +422,7 @@ pub fn convert(markdown: &str) -> Result<String> {
 /// ```
 pub fn convert_with_strategy(markdown: &str, strategy: UnsupportedTagsStrategy) -> Result<String> {
     let processed_markdown = preprocess_v2_html_tags(markdown);
-    let tree = to_mdast(&processed_markdown, &ParseOptions::gfm())
-        .map_err(|message| Error::MarkdownParse { message })?;
+    let tree = native::parse(&processed_markdown)?;
 
     let definitions = collect_definitions(&tree);
     let context = RenderContext {

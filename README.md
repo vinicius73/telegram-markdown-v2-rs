@@ -15,19 +15,20 @@ telegram-markdown-v2 = "0.1"
 
 ### Input mapping
 
-This library converts **regular Markdown/GFM** (plus Telegram HTML extensions) into **Telegram MarkdownV2**. It does not accept MarkdownV2 syntax as input.
+This library converts **regular Markdown/GFM** into **Telegram MarkdownV2**. It also recognizes native Telegram spoilers, expandable blockquotes and the Telegram HTML extensions listed below.
 
 | Telegram result | Library input | MarkdownV2 output |
 | --- | --- | --- |
-| bold | `**text**` | `*text*` |
+| bold | `**text**` or `__text__` | `*text*` |
 | italic | `*text*` or `_text_` | `_text_` |
 | underline | `<u>text</u>` | `__text__` |
-| spoiler | `<span class="tg-spoiler">text</span>` | `\|\|text\|\|` |
+| spoiler | `\|\|text\|\|` or `<span class="tg-spoiler">text</span>` | `\|\|text\|\|` |
 | link / mention | `[label](https://…)` or `[label](tg://user?id=…)` | `[label](url)` — only `)` and `\` escaped inside `(...)` |
 | custom emoji | `![emoji](tg://emoji?id=…)` | `![emoji](tg://emoji?id=…)` |
 | date/time | `![label](tg://time?unix=…&format=…)` or `<tg-time unix="…" format="…">label</tg-time>` | `![label](tg://time?unix=…&format=…)` |
 | code with language | fenced block with language tag | fenced block with language tag |
 | blockquote | line starting with `>` | line starting with `>` |
+| expandable blockquote | quoted lines ending in `\|\|` on the last line | quoted lines ending in `\|\|` |
 
 ### Usage
 
@@ -63,7 +64,17 @@ fn main() -> telegram_markdown_v2::Result<()> {
 
 #### Telegram-specific extensions
 
-Outside inline/fenced code, the converter recognizes:
+Use `||…||` around a spoiler. The content can include GFM formatting, so `||**secret**||` becomes `||*secret*||`. Escape literal pipes with `\|`.
+
+An unpaired `||` at the end of the last quoted line makes the quote expandable. Use `**>` to start it immediately after another quote:
+
+```markdown
+> Regular quote
+**>First line of the expandable quote
+> Last line||
+```
+
+Outside inline/fenced code, the converter also recognizes:
 
 - `<u>…</u>` / `<ins>…</ins>` → `__…__` (underline)
 - `<span class="tg-spoiler">…</span>` / `<tg-spoiler>…</tg-spoiler>` → `||…||` (spoiler)

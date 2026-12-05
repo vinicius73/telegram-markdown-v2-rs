@@ -43,6 +43,9 @@
 //!
 //! Outside inline/fenced code, the converter recognizes:
 //!
+//! - `||…||` as a spoiler, with GFM formatting inside
+//! - A final unpaired `||` on a quoted line as an expandable blockquote marker.
+//!   Use `**>` to start the expandable quote immediately after a regular quote.
 //! - `<u>…</u>` and `<ins>…</ins>` as underline (`__…__`)
 //! - `<span class="tg-spoiler">…</span>` and `<tg-spoiler>…</tg-spoiler>` as spoiler (`||…||`)
 //! - `<tg-emoji emoji-id="…">…</tg-emoji>` as custom emoji (`![…](tg://emoji?id=…)`)
