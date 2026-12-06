@@ -74,6 +74,8 @@ An unpaired `||` at the end of the last quoted line makes the quote expandable. 
 > Last line||
 ```
 
+An unpaired Telegram HTML tag is displayed literally. For example, `<u>a<u>` becomes `<u\>a<u\>` in MarkdownV2. The `Remove` strategy drops the unpaired tags and keeps their text.
+
 Outside inline/fenced code, the converter also recognizes:
 
 - `<u>…</u>` / `<ins>…</ins>` → `__…__` (underline)

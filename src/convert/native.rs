@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use markdown::mdast::Node;
-use markdown::{ParseOptions, to_mdast};
 
-use super::{EXPAND_END, EXPAND_FIRST_LINE, SPOILER_MARK, is_escaped};
-use crate::errors::{Error, Result};
+use super::{EXPAND_END, EXPAND_FIRST_LINE, SPOILER_MARK, is_escaped, parse_gfm};
+use crate::errors::Result;
 
 struct Edit {
     range: Range<usize>,
@@ -160,9 +159,6 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
 
 /// Use GFM source positions to recognize native syntax only where Markdown allows text.
 pub(super) fn parse(source: &str) -> Result<Node> {
-    let parse_gfm = |source: &str| {
-        to_mdast(source, &ParseOptions::gfm()).map_err(|message| Error::MarkdownParse { message })
-    };
     let mut tree = parse_gfm(source)?;
     if !source.contains("||") {
         return Ok(tree);

@@ -1,12 +1,14 @@
+use markdown::{ParseOptions, mdast::Node, to_mdast};
 use regex::Regex;
 use std::sync::OnceLock;
 
 use crate::definitions::collect_definitions;
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::handlers::{RenderContext, Renderer};
 use crate::types::{TextType, UnsupportedTagsStrategy};
 use crate::utils::escape_symbols;
 
+mod html;
 mod native;
 
 const U_START: &str = "TGMDV2USTART";
@@ -17,26 +19,17 @@ const EXPAND_FIRST: &str = "TGMDV2EXPFIRST ";
 const EXPAND_END: &str = "<:TGMDV2EXPENDMARK";
 const EXPAND_FIRST_LINE: &str = "> TGMDV2EXPFIRST ";
 
-const UNDERLINE_PATTERN: &str = r"(?s)<(?:u|ins)>(.*?)</(?:u|ins)>";
-const SPOILER_PATTERN: &str =
-    r#"(?s)<(?:span class="tg-spoiler"|tg-spoiler)>(.*?)</(?:span|tg-spoiler)>"#;
 const TG_EMOJI_PATTERN: &str = r#"(?s)<tg-emoji emoji-id="([^"]+)">(.*?)</tg-emoji>"#;
 const TG_TIME_PATTERN: &str =
     r#"(?s)<tg-time unix="([^"]+)"(?: format="([^"]*)")?>(.*?)</tg-time>"#;
 const EXPANDABLE_BLOCKQUOTE_PATTERN: &str = r"(?s)<blockquote\s+expandable>(.*?)</blockquote>";
 
-static UNDERLINE_RE: OnceLock<Regex> = OnceLock::new();
-static SPOILER_RE: OnceLock<Regex> = OnceLock::new();
 static EXPANDABLE_BLOCKQUOTE_RE: OnceLock<Regex> = OnceLock::new();
 static TG_EMOJI_RE: OnceLock<Regex> = OnceLock::new();
 static TG_TIME_RE: OnceLock<Regex> = OnceLock::new();
 
-fn underline_re() -> &'static Regex {
-    UNDERLINE_RE.get_or_init(|| Regex::new(UNDERLINE_PATTERN).expect("invalid underline regex"))
-}
-
-fn spoiler_re() -> &'static Regex {
-    SPOILER_RE.get_or_init(|| Regex::new(SPOILER_PATTERN).expect("invalid spoiler regex"))
+fn parse_gfm(source: &str) -> Result<Node> {
+    to_mdast(source, &ParseOptions::gfm()).map_err(|message| Error::MarkdownParse { message })
 }
 
 fn expandable_blockquote_re() -> &'static Regex {
@@ -189,9 +182,13 @@ enum CodeSyntax {
     Telegram,
 }
 
-fn transform_outside_inline_code<F>(input: &str, syntax: CodeSyntax, transform: &mut F) -> String
+fn transform_outside_inline_code<F>(
+    input: &str,
+    syntax: CodeSyntax,
+    transform: &mut F,
+) -> Result<String>
 where
-    F: FnMut(&str) -> String,
+    F: FnMut(&str) -> Result<String>,
 {
     if !input.as_bytes().contains(&b'`') {
         return transform(input);
@@ -242,7 +239,7 @@ where
         };
 
         if plain_start < i {
-            out.push_str(&transform(&input[plain_start..i]));
+            out.push_str(&transform(&input[plain_start..i])?);
         }
 
         let end = close_start + tick_len;
@@ -252,32 +249,33 @@ where
     }
 
     if plain_start < input.len() {
-        out.push_str(&transform(&input[plain_start..]));
+        out.push_str(&transform(&input[plain_start..])?);
     }
 
-    out
+    Ok(out)
 }
 
-fn transform_outside_code<F>(input: &str, syntax: CodeSyntax, mut transform: F) -> String
+fn transform_outside_code<F>(input: &str, syntax: CodeSyntax, mut transform: F) -> Result<String>
 where
-    F: FnMut(&str) -> String,
+    F: FnMut(&str) -> Result<String>,
 {
     let mut out = String::with_capacity(input.len());
     let mut fence: Option<Fence> = None;
     let mut outside_buf = String::with_capacity(input.len());
 
-    let flush_outside = |out: &mut String, buf: &mut String, transform: &mut F| {
+    let flush_outside = |out: &mut String, buf: &mut String, transform: &mut F| -> Result<()> {
         if !buf.is_empty() {
-            out.push_str(&transform_outside_inline_code(buf, syntax, transform));
+            out.push_str(&transform_outside_inline_code(buf, syntax, transform)?);
             buf.clear();
         }
+        Ok(())
     };
 
     for line in input.split_inclusive('\n') {
         if let Some(marker) = fence_marker(line) {
             match fence {
                 None => {
-                    flush_outside(&mut out, &mut outside_buf, &mut transform);
+                    flush_outside(&mut out, &mut outside_buf, &mut transform)?;
                     fence = Some(marker);
                     out.push_str(line);
                     continue;
@@ -298,16 +296,16 @@ where
         }
     }
 
-    flush_outside(&mut out, &mut outside_buf, &mut transform);
-    out
+    flush_outside(&mut out, &mut outside_buf, &mut transform)?;
+    Ok(out)
 }
 
-fn preprocess_v2_html_tags(text: &str) -> String {
+fn preprocess_v2_html_tags(text: &str, strategy: UnsupportedTagsStrategy) -> Result<String> {
     transform_outside_code(text, CodeSyntax::Gfm, |chunk| {
-        let chunk = preprocess_expandable_blockquotes(chunk);
         if !chunk.contains('<') {
-            return chunk;
+            return Ok(chunk.to_owned());
         }
+        let chunk = preprocess_expandable_blockquotes(&html::normalize(chunk, strategy)?);
 
         let with_emojis = tg_emoji_re().replace_all(&chunk, |caps: &regex::Captures| {
             tg_emoji_to_markdown(&caps[1], &caps[2])
@@ -320,14 +318,7 @@ fn preprocess_v2_html_tags(text: &str) -> String {
                     &caps[3],
                 )
             });
-        let with_underlines =
-            underline_re().replace_all(with_times.as_ref(), format!("{U_START}${{1}}{U_END}"));
-        spoiler_re()
-            .replace_all(
-                with_underlines.as_ref(),
-                format!("{SPOILER_MARK}${{1}}{SPOILER_MARK}"),
-            )
-            .to_string()
+        Ok(with_times.into_owned())
     })
 }
 
@@ -353,9 +344,9 @@ fn postprocess_v2_chunk(chunk: &str) -> String {
     with_underlines.replace(SPOILER_MARK, "||")
 }
 
-fn finalize_v2_output(rendered: &str) -> String {
+fn finalize_v2_output(rendered: &str) -> Result<String> {
     transform_outside_code(rendered, CodeSyntax::Telegram, |chunk| {
-        postprocess_v2_chunk(&chunk.replace("<!---->\n", ""))
+        Ok(postprocess_v2_chunk(&chunk.replace("<!---->\n", "")))
     })
 }
 
@@ -421,7 +412,7 @@ pub fn convert(markdown: &str) -> Result<String> {
 /// # }
 /// ```
 pub fn convert_with_strategy(markdown: &str, strategy: UnsupportedTagsStrategy) -> Result<String> {
-    let processed_markdown = preprocess_v2_html_tags(markdown);
+    let processed_markdown = preprocess_v2_html_tags(markdown, strategy)?;
     let tree = native::parse(&processed_markdown)?;
 
     let definitions = collect_definitions(&tree);
@@ -432,5 +423,5 @@ pub fn convert_with_strategy(markdown: &str, strategy: UnsupportedTagsStrategy) 
 
     let renderer = Renderer::new(&context);
     let result = renderer.render_root(&tree)?;
-    Ok(finalize_v2_output(&result))
+    finalize_v2_output(&result)
 }
